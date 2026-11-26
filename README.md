@@ -1,6 +1,6 @@
 # FLOWTIX
 
-FLOWTIX — Automatización de Constancias de Actividad Complementaria
+FLOWTIX — Automatización Asistida de Constancias de Actividad Complementaria
 
 Sistema automatizado desarrollado en Python para la generación de constancias de cumplimiento de actividades complementarias del Instituto Tecnológico de Matehuala (TecNM), incorporando validación digital mediante hash SHA-256 y código QR.
 
