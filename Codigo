@@ -246,8 +246,8 @@ ENVIO_ERROR = "Error"
 
 SMTP_SERVER = os.getenv("SMTP_SERVER", "smtp.gmail.com")
 SMTP_PORT = int(os.getenv("SMTP_PORT", "465"))
-EMAIL_REMITENTE = os.getenv("EMAIL_USER", "leonardobelcast06@gmail.com")
-EMAIL_PASSWORD = os.getenv("EMAIL_PASS", "hmwj vzmo mxed rboz")
+EMAIL_REMITENTE = os.getenv("EMAIL_USER", "")
+EMAIL_PASSWORD = os.getenv("EMAIL_PASS", "")
 
 RUTA_EXCEL_DEFECTO = Path.home() / "Downloads" / "Constancias_Actualizado.xlsx"
 CARPETA_PDF_SALIDA = Path.home() / "Downloads" / "Constancias_PDF"
