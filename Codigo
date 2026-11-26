@@ -1,0 +1,1445 @@
+"""
+Gestor de Constancias y Envío por Correo con PDF Adjunto
+=========================================================
+
+Dependencias:
+    pip install customtkinter pandas openpyxl reportlab qrcode pillow
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import os
+import queue
+import re
+import smtplib
+import ssl
+import threading
+import tkinter as tk
+from email.message import EmailMessage
+from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
+
+import customtkinter as ctk
+import pandas as pd
+import qrcode
+from reportlab.lib import colors
+from reportlab.lib.pagesizes import letter
+from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+from reportlab.lib.units import cm
+from reportlab.platypus import Image, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+
+
+# =============================================================================
+# 1. GENERACIÓN DE CONSTANCIA PDF (QR + HASH SHA-256)
+# =============================================================================
+def calcular_hash(folio: str, num_control: str, alumno: str, actividad: str) -> str:
+    payload = f"{folio}|{num_control}|{alumno}|{actividad}".encode("utf-8")
+    return "SHA256-" + hashlib.sha256(payload).hexdigest()[:16].upper()
+
+
+def generar_qr_imagen(texto_qr: str, size_cm: float = 2.4) -> Image:
+    qr = qrcode.QRCode(version=1, box_size=6, border=2)
+    qr.add_data(texto_qr)
+    qr.make(fit=True)
+    pil_img = qr.make_image(fill_color="black", back_color="white")
+
+    buf = io.BytesIO()
+    pil_img.save(buf, format="PNG")
+    buf.seek(0)
+    return Image(buf, width=size_cm * cm, height=size_cm * cm)
+
+
+def crear_constancia_pdf(salida_pdf: str | Path | io.BytesIO, datos: dict) -> str:
+    doc = SimpleDocTemplate(
+        salida_pdf,
+        pagesize=letter,
+        rightMargin=1.8 * cm,
+        leftMargin=1.8 * cm,
+        topMargin=1.6 * cm,
+        bottomMargin=1.6 * cm,
+    )
+    styles = getSampleStyleSheet()
+    story = []
+
+    hash_val = calcular_hash(
+        datos["folio"],
+        datos["num_control"],
+        datos["alumno"],
+        datos["taller"],
+    )
+    qr_img = generar_qr_imagen(
+        f"FOLIO:{datos['folio']}|CTRL:{datos['num_control']}|{hash_val}"
+    )
+
+    titulo_style = ParagraphStyle(
+        "TituloConstancia",
+        parent=styles["Heading2"],
+        alignment=1,
+        spaceAfter=4,
+    )
+    story.append(Paragraph("INSTITUTO TECNOLÓGICO DE MATEHUALA", titulo_style))
+    story.append(
+        Paragraph("<b>CONSTANCIA DE CUMPLIMIENTO DE ACTIVIDAD COMPLEMENTARIA</b>", titulo_style)
+    )
+    story.append(
+        Paragraph(
+            f"<font size=8>Código: {datos['codigo']} | Revisión: {datos['revision']} | "
+            f"<b>Folio: {datos['folio']}</b></font>",
+            ParagraphStyle("Meta", parent=styles["Normal"], alignment=1, spaceAfter=10),
+        )
+    )
+
+    cuerpo = (
+        f"<b>C. {datos['jefe_servicios_escolares']}</b><br/>"
+        f"JEFE(A) DEL DEPARTAMENTO DE SERVICIOS ESCOLARES<br/>"
+        f"PRESENTE.<br/><br/>"
+        f"El(La) que suscribe <b>{datos['promotor_o_extraescolares']}</b>, por este medio se permite hacer "
+        f"de su conocimiento que el(la) estudiante <b>{datos['alumno']}</b> con número de control "
+        f"<b>{datos['num_control']}</b> de la carrera de <b>{datos['carrera']}</b>, ha CUMPLIDO su actividad "
+        f"complementaria con el nivel de desempeño <b>{datos['nivel_desempeno']}</b> y un valor numérico de "
+        f"<b>{datos['valor_numerico']}</b>, durante el periodo escolar <b>{datos['periodo']}</b> con un valor "
+        f"curricular de <b>{datos['creditos']} crédito(s)</b>."
+    )
+    story.append(
+        Paragraph(
+            cuerpo,
+            ParagraphStyle("Cuerpo", parent=styles["Normal"], leading=14, spaceAfter=12),
+        )
+    )
+
+    tabla_actividad = Table(
+        [
+            ["Dato de la Actividad", "Detalle Registrado en Sistema"],
+            ["Nombre del Taller / Disciplina", datos["taller"]],
+            ["Rubro de Actividad", datos["rubro"]],
+            ["Total de Horas Acreditadas", datos["horas"]],
+        ],
+        colWidths=[7.5 * cm, 10.5 * cm],
+    )
+    tabla_actividad.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1B396A")),
+                ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+                ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+                ("GRID", (0, 0), (-1, -1), 0.6, colors.grey),
+                ("PADDING", (0, 0), (-1, -1), 6),
+            ]
+        )
+    )
+    story.append(tabla_actividad)
+    story.append(Spacer(1, 12))
+
+    niveles = [0, 1, 2, 3, 4]
+    encabezado_rubrica = [
+        "Criterio de Evaluación",
+        "Insuf. (0)",
+        "Suf. (1)",
+        "Bueno (2)",
+        "Not. (3)",
+        "Exc. (4)",
+    ]
+    filas_rubrica = [encabezado_rubrica]
+
+    for criterio, puntaje in datos["criterios"]:
+        fila = [Paragraph(f"<font size=8>{criterio}</font>", styles["Normal"])]
+        for n in niveles:
+            fila.append("X" if puntaje == n else "")
+        filas_rubrica.append(fila)
+
+    tabla_rubrica = Table(
+        filas_rubrica,
+        colWidths=[9.5 * cm, 1.7 * cm, 1.7 * cm, 1.7 * cm, 1.7 * cm, 1.7 * cm],
+    )
+    tabla_rubrica.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1B396A")),
+                ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+                ("ALIGN", (1, 1), (-1, -1), "CENTER"),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("GRID", (0, 0), (-1, -1), 0.6, colors.grey),
+                ("PADDING", (0, 0), (-1, -1), 5),
+            ]
+        )
+    )
+    story.append(tabla_rubrica)
+    story.append(Spacer(1, 12))
+
+    story.append(
+        Paragraph(
+            f"<font size=9>{datos['lugar_fecha']}</font>",
+            ParagraphStyle("Fecha", parent=styles["Normal"], spaceAfter=10),
+        )
+    )
+
+    bloque_validacion = Table(
+        [
+            [
+                Paragraph(
+                    f"<font size=8><b>Validación Digital Automatizada (FLOWTIX)</b><br/>"
+                    f"Hash: {hash_val}<br/>"
+                    f"Instructor: {datos['instructor']}<br/>"
+                    f"Vo. Bo.: {datos['vo_bo']}</font>",
+                    styles["Normal"],
+                ),
+                qr_img,
+            ]
+        ],
+        colWidths=[14.8 * cm, 3.2 * cm],
+    )
+    bloque_validacion.setStyle(
+        TableStyle(
+            [
+                ("BOX", (0, 0), (-1, -1), 0.6, colors.HexColor("#1B396A")),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("ALIGN", (1, 0), (1, 0), "CENTER"),
+                ("PADDING", (0, 0), (-1, -1), 6),
+            ]
+        )
+    )
+    story.append(bloque_validacion)
+
+    doc.build(story)
+    return hash_val
+
+
+# =============================================================================
+# 2. CONSTANTES Y CONFIGURACIÓN GLOBAL
+# =============================================================================
+COL_CONTROL = "No_Control"
+COL_NOMBRE = "Nombre_Alumno"
+COL_CORREO = "Correo_Institucional"
+COL_TALLER = "Taller"
+COL_ESTATUS = "Estatus_Acreditacion"
+COL_FOLIO = "Folio_Constancia"
+COL_ENVIO = "Estado_Envio"
+
+COLUMNAS_ESPERADAS = [
+    COL_CONTROL,
+    COL_NOMBRE,
+    COL_CORREO,
+    COL_TALLER,
+    "Horas_Acomuladas",
+    "Porcentaje_Asistencias",
+    "Calificacion_Desempeño",
+    COL_ESTATUS,
+    COL_FOLIO,
+    COL_ENVIO,
+]
+
+COLUMNAS_TABLA = [
+    (COL_CONTROL, "No. Control", 95),
+    (COL_NOMBRE, "Alumno", 230),
+    (COL_TALLER, "Taller", 140),
+    (COL_ESTATUS, "Estatus", 120),
+    (COL_FOLIO, "Folio", 160),
+    (COL_ENVIO, "Envío", 85),
+]
+
+ESTATUS_ACREDITADO = "ACREDITADO"
+ENVIO_PENDIENTE = "Pendiente"
+ENVIO_ENVIADO = "Enviado"
+ENVIO_ERROR = "Error"
+
+SMTP_SERVER = os.getenv("SMTP_SERVER", "smtp.gmail.com")
+SMTP_PORT = int(os.getenv("SMTP_PORT", "465"))
+EMAIL_REMITENTE = os.getenv("EMAIL_USER", "leonardobelcast06@gmail.com")
+EMAIL_PASSWORD = os.getenv("EMAIL_PASS", "hmwj vzmo mxed rboz")
+
+RUTA_EXCEL_DEFECTO = Path.home() / "Downloads" / "Constancias_Actualizado.xlsx"
+CARPETA_PDF_SALIDA = Path.home() / "Downloads" / "Constancias_PDF"
+
+COLOR_FONDO = "#F3F6FB"
+COLOR_PANEL = "#FFFFFF"
+COLOR_BORDE = "#D9E2EF"
+COLOR_TEXTO = "#1F2937"
+COLOR_TEXTO_SUAVE = "#64748B"
+COLOR_PRIMARIO = "#3B82F6"
+COLOR_PRIMARIO_HOVER = "#2563EB"
+COLOR_EXITO = "#22C55E"
+COLOR_EXITO_HOVER = "#16A34A"
+COLOR_AVISO = "#F59E0B"
+COLOR_AVISO_HOVER = "#D97706"
+COLOR_ACENTO = "#8B5CF6"
+COLOR_ACENTO_HOVER = "#7C3AED"
+COLOR_NEUTRO = "#CBD5E1"
+COLOR_NEUTRO_HOVER = "#B6C3D4"
+COLOR_ENCABEZADO = "#DBEAFE"
+
+FILA_ENVIADO = "#DCFCE7"
+FILA_ERROR = "#FEE2E2"
+FILA_NO_ACREDITADO = "#FEF3C7"
+FILA_NORMAL = "#FFFFFF"
+
+ctk.set_appearance_mode("light")
+ctk.set_default_color_theme("blue")
+
+
+# =============================================================================
+# 3. CAPA DE DATOS: GESTOR DEL ARCHIVO EXCEL
+# =============================================================================
+class GestorExcelConstancias:
+    """Lee, normaliza y guarda la información de constancias en un .xlsx."""
+
+    def __init__(self, ruta_excel: str | Path = RUTA_EXCEL_DEFECTO, hoja: str | None = None):
+        self.ruta_excel = Path(ruta_excel)
+        self.hoja = hoja
+        self.df = pd.DataFrame(columns=COLUMNAS_ESPERADAS)
+
+    def inicializar_si_no_existe(self) -> None:
+        self.ruta_excel.parent.mkdir(parents=True, exist_ok=True)
+        if self.ruta_excel.exists():
+            return
+
+        nombre_hoja = self.hoja or "Hoja1"
+        ejemplo = pd.DataFrame(
+            [
+                {
+                    COL_CONTROL: "24660012",
+                    COL_NOMBRE: "Francisco Leonardo Hernandez Orozco",
+                    COL_CORREO: "cast8337@gmail.com",
+                    COL_TALLER: "Manualidades",
+                    "Horas_Acomuladas": "20",
+                    "Porcentaje_Asistencias": "10",
+                    "Calificacion_Desempeño": "5",
+                    COL_ESTATUS: "ACREDITADO",
+                    COL_FOLIO: "TEC-MAT-DEP-2026-005",
+                    COL_ENVIO: "",
+                },
+            ]
+        )
+        with pd.ExcelWriter(self.ruta_excel, engine="openpyxl") as writer:
+            ejemplo.to_excel(writer, sheet_name=nombre_hoja, index=False)
+        self.hoja = nombre_hoja
+
+    def cargar(self, nueva_ruta: str | None = None, nueva_hoja: str | None = None) -> pd.DataFrame:
+        if nueva_ruta:
+            self.ruta_excel = Path(nueva_ruta)
+        if nueva_hoja and nueva_hoja.strip():
+            self.hoja = nueva_hoja.strip()
+
+        self.inicializar_si_no_existe()
+
+        with pd.ExcelFile(self.ruta_excel, engine="openpyxl") as xl:
+            if not self.hoja or self.hoja not in xl.sheet_names:
+                self.hoja = xl.sheet_names[0]
+
+        raw = pd.read_excel(
+            self.ruta_excel, sheet_name=self.hoja, header=None, dtype=str
+        ).fillna("")
+
+        claves = {"no_control", "nombre_alumno", "correo_institucional", "taller"}
+        fila_header = 0
+        for i, fila in raw.iterrows():
+            if {str(v).strip().lower() for v in fila.values} & claves:
+                fila_header = i
+                break
+
+        encabezados = [str(v).strip() for v in raw.iloc[fila_header].values]
+        df = raw.iloc[fila_header + 1 :].copy()
+        df.columns = encabezados
+
+        validas = [c for c in df.columns if c and not c.startswith("Unnamed:")]
+        if validas:
+            df = df[validas]
+
+        for col in df.columns:
+            df[col] = df[col].astype(str).str.strip()
+
+        if len(df) > 0:
+            df = df[df.apply(lambda r: any(v != "" for v in r), axis=1)].reset_index(drop=True)
+
+        if COL_ENVIO not in df.columns:
+            df[COL_ENVIO] = ""
+
+        self.df = df
+        return self.df
+
+    def guardar(self) -> None:
+        self.ruta_excel.parent.mkdir(parents=True, exist_ok=True)
+        nombre_hoja = self.hoja or "Hoja1"
+        existe = self.ruta_excel.exists()
+        opciones = {"mode": "a", "if_sheet_exists": "replace"} if existe else {"mode": "w"}
+
+        with pd.ExcelWriter(self.ruta_excel, engine="openpyxl", **opciones) as writer:
+            self.df.to_excel(writer, sheet_name=nombre_hoja, index=False)
+
+
+# =============================================================================
+# 4. CAPA DE SERVICIO: GENERACIÓN DE PDF Y ENVÍO DE CORREOS
+# =============================================================================
+class ServicioCorreo:
+    """Valida registros, genera la constancia PDF y envía los correos por SMTP."""
+
+    def __init__(
+        self,
+        servidor: str,
+        puerto: int,
+        remitente: str,
+        password: str,
+        guardar_copia_local: bool = True,
+        carpeta_pdf: Path = CARPETA_PDF_SALIDA,
+    ):
+        self.servidor = servidor
+        self.puerto = puerto
+        self.remitente = remitente
+        self.password = password
+        self.guardar_copia_local = guardar_copia_local
+        self.carpeta_pdf = Path(carpeta_pdf)
+
+    @property
+    def configurado(self) -> bool:
+        return bool(self.remitente and self.password)
+
+    @staticmethod
+    def _obtener_campo(fila: pd.Series, *claves: str, default: str = "") -> str:
+        for clave in claves:
+            if clave in fila and str(fila[clave]).strip():
+                return str(fila[clave]).strip()
+        return default
+
+    @staticmethod
+    def _nombre_archivo_seguro(texto: str) -> str:
+        limpio = re.sub(r"[^A-Za-z0-9_-]+", "_", texto.strip())
+        return limpio.strip("_") or "constancia"
+
+    @staticmethod
+    def motivo_no_enviable(fila: pd.Series, permitir_reenvio: bool) -> str | None:
+        correo = str(fila.get(COL_CORREO, "")).strip()
+        estatus = str(fila.get(COL_ESTATUS, "")).strip().upper()
+        envio = str(fila.get(COL_ENVIO, "")).strip().lower()
+
+        if not correo or "@" not in correo:
+            return "Sin correo válido"
+        if estatus != ESTATUS_ACREDITADO:
+            return f"Estatus: {estatus or 'SIN ESTATUS'}"
+        if envio == ENVIO_ENVIADO.lower() and not permitir_reenvio:
+            return "Ya enviado"
+        return None
+
+    def construir_datos_pdf(self, fila: pd.Series) -> dict:
+        """Extrae y normaliza los campos de una fila del Excel para crear_constancia_pdf."""
+        alumno = self._obtener_campo(fila, COL_NOMBRE, default="ESTUDIANTE")
+        num_control = self._obtener_campo(fila, COL_CONTROL, default="00000000")
+        taller = self._obtener_campo(fila, COL_TALLER, default="Actividad Complementaria")
+        folio = self._obtener_campo(fila, COL_FOLIO, default=f"EXT-2026-{num_control}")
+
+        horas_raw = self._obtener_campo(
+            fila, "Horas_Acomuladas", "Horas_Acumuladas", "Horas", default="20"
+        )
+        asist_raw = self._obtener_campo(
+            fila, "Porcentaje_Asistencias", "Porcentaje_Asistencia", "Asistencia", default=""
+        )
+        cal_raw = self._obtener_campo(
+            fila, "Calificacion_Desempeño", "Calificacion_Desempeno", "Calificacion", default="4"
+        )
+
+        try:
+            cal_num = float(cal_raw)
+        except ValueError:
+            cal_num = 4.0
+
+        # Escala de rúbrica (0 a 4)
+        puntaje_rubrica = max(0, min(4, int(round(cal_num))))
+        niveles_texto = {
+            4: "EXCELENTE",
+            3: "NOTABLE",
+            2: "BUENO",
+            1: "SUFICIENTE",
+            0: "INSUFICIENTE",
+        }
+        nivel_desempeno = self._obtener_campo(
+            fila, "Nivel_Desempeno", default=niveles_texto.get(puntaje_rubrica, "EXCELENTE")
+        ).upper()
+
+        horas_detalle = f"{horas_raw} horas" + (
+            f" (Asistencia / sesiones: {asist_raw})" if asist_raw else ""
+        )
+
+        return {
+            "codigo": self._obtener_campo(fila, "Codigo", default="TecNM-VI-PO-003-02"),
+            "revision": self._obtener_campo(fila, "Revision", default="0"),
+            "folio": folio,
+            "jefe_servicios_escolares": self._obtener_campo(
+                fila, "Jefe_Servicios_Escolares", default="JEFE(A) DE SERVICIOS ESCOLARES"
+            ),
+            "promotor_o_extraescolares": self._obtener_campo(
+                fila,
+                "Promotor_O_Extraescolares",
+                default="COORDINACIÓN DE ACTIVIDADES EXTRAESCOLARES",
+            ),
+            "alumno": alumno,
+            "num_control": num_control,
+            "carrera": self._obtener_campo(
+                fila, "Carrera", default="Ingeniería / Licenciatura TecNM"
+            ),
+            "nivel_desempeno": nivel_desempeno,
+            "valor_numerico": str(cal_num),
+            "periodo": self._obtener_campo(
+                fila, "Periodo", default="Agosto - Diciembre 2026"
+            ),
+            "creditos": self._obtener_campo(fila, "Creditos", default="1"),
+            "taller": taller,
+            "rubro": self._obtener_campo(
+                fila, "Rubro", default="Promoción Deportiva y Cultural (TecNM-VI-PO-003)"
+            ),
+            "horas": horas_detalle,
+            "criterios": [
+                (
+                    "Cumple en tiempo y forma con las actividades y sesiones encomendadas.",
+                    puntaje_rubrica,
+                ),
+                (
+                    "Trabaja en equipo y muestra disposición e integración en la disciplina.",
+                    puntaje_rubrica,
+                ),
+                (
+                    "Demuestra compromiso, disciplina y respeto al reglamento.",
+                    puntaje_rubrica,
+                ),
+            ],
+            "lugar_fecha": self._obtener_campo(
+                fila,
+                "Lugar_Fecha",
+                default="Se extiende la presente en la ciudad de Matehuala, San Luis Potosí, a los 26 días del mes de noviembre de 2026.",
+            ),
+            "instructor": self._obtener_campo(
+                fila, "Instructor", default="INSTRUCTOR DEL TALLER"
+            ),
+            "vo_bo": self._obtener_campo(
+                fila, "Vo_Bo", default="JEFE(A) DE EXTRAESCOLARES"
+            ),
+        }
+
+    def generar_pdf_bytes(self, fila: pd.Series) -> tuple[bytes, str, str]:
+        """Genera el PDF en memoria y devuelve (bytes_pdf, nombre_archivo_pdf, hash_val)."""
+        datos = self.construir_datos_pdf(fila)
+        buf = io.BytesIO()
+        hash_val = crear_constancia_pdf(buf, datos)
+        pdf_bytes = buf.getvalue()
+
+        nombre_base = self._nombre_archivo_seguro(
+            f"Constancia_{datos['num_control']}_{datos['folio']}"
+        )
+        nombre_archivo = f"{nombre_base}.pdf"
+
+        if self.guardar_copia_local:
+            self.carpeta_pdf.mkdir(parents=True, exist_ok=True)
+            (self.carpeta_pdf / nombre_archivo).write_bytes(pdf_bytes)
+
+        return pdf_bytes, nombre_archivo, hash_val
+
+    def construir_mensaje(self, fila: pd.Series) -> EmailMessage:
+        alumno = self._obtener_campo(fila, COL_NOMBRE, default="Estudiante")
+        taller = self._obtener_campo(fila, COL_TALLER, default="Actividad Complementaria")
+        estatus = self._obtener_campo(fila, COL_ESTATUS, default=ESTATUS_ACREDITADO).upper()
+        folio = self._obtener_campo(fila, COL_FOLIO, default="Sin folio")
+        correo = self._obtener_campo(fila, COL_CORREO)
+
+        pdf_bytes, nombre_pdf, hash_val = self.generar_pdf_bytes(fila)
+
+        msg = EmailMessage()
+        msg["Subject"] = (
+            f"Constancia de Taller — {taller} ({folio})"
+            if folio
+            else f"Constancia de Taller — {taller}"
+        )
+        msg["From"] = self.remitente
+        msg["To"] = correo
+        msg.set_content(
+            f"Hola {alumno},\n\n"
+            f"Te enviamos adjunta tu constancia en formato PDF correspondiente al taller "
+            f"extraescolar '{taller}':\n"
+            f"- Estatus de acreditación: {estatus}\n"
+            f"- Folio de constancia: {folio}\n"
+            f"- Hash de validación: {hash_val}\n\n"
+            f"Saludos cordiales."
+        )
+        msg.add_attachment(
+            pdf_bytes,
+            maintype="application",
+            subtype="pdf",
+            filename=nombre_pdf,
+        )
+        return msg
+
+    def enviar_lote(
+        self,
+        registros: list[tuple[int, pd.Series]],
+        cola: queue.Queue,
+        cancelar: threading.Event,
+    ) -> None:
+        """Envía uno o varios registros reutilizando una única sesión SMTP."""
+        total = len(registros)
+        try:
+            contexto = ssl.create_default_context()
+            with smtplib.SMTP_SSL(
+                self.servidor, self.puerto, context=contexto, timeout=30
+            ) as smtp:
+                smtp.login(self.remitente, self.password)
+
+                for posicion, (idx, fila) in enumerate(registros, start=1):
+                    if cancelar.is_set():
+                        cola.put(("cancelado", posicion - 1, total))
+                        return
+                    try:
+                        mensaje = self.construir_mensaje(fila)
+                        smtp.send_message(mensaje)
+                        cola.put(("resultado", posicion, total, idx, ENVIO_ENVIADO, "PDF adjunto"))
+                    except Exception as exc:
+                        cola.put(("resultado", posicion, total, idx, ENVIO_ERROR, str(exc)))
+
+            cola.put(("fin", total))
+        except smtplib.SMTPAuthenticationError:
+            cola.put(
+                (
+                    "fatal",
+                    "Autenticación rechazada. Verifica el correo y usa una "
+                    "contraseña de aplicación (no tu contraseña normal).",
+                )
+            )
+        except Exception as exc:
+            cola.put(("fatal", f"No se pudo conectar con el servidor de correo:\n{exc}"))
+
+
+# =============================================================================
+# 5. VENTANAS AUXILIARES
+# =============================================================================
+class VentanaCredenciales(ctk.CTkToplevel):
+    """Diálogo para capturar el correo remitente y su contraseña de aplicación."""
+
+    def __init__(self, master, servicio: ServicioCorreo):
+        super().__init__(master, fg_color=COLOR_FONDO)
+        self.servicio = servicio
+        self.title("Configurar correo remitente")
+        self.geometry("440x330")
+        self.resizable(False, False)
+        self.transient(master)
+        self.after(150, self.grab_set)
+
+        ctk.CTkLabel(
+            self,
+            text="Cuenta de envío",
+            font=ctk.CTkFont(size=18, weight="bold"),
+            text_color=COLOR_TEXTO,
+        ).pack(anchor="w", padx=24, pady=(20, 2))
+        ctk.CTkLabel(
+            self,
+            text="Las credenciales solo se guardan en memoria\nmientras la aplicación esté abierta.",
+            justify="left",
+            text_color=COLOR_TEXTO_SUAVE,
+        ).pack(anchor="w", padx=24, pady=(0, 12))
+
+        self.entry_correo = ctk.CTkEntry(self, width=390, placeholder_text="correo@gmail.com")
+        self.entry_correo.pack(padx=24, pady=6)
+        self.entry_correo.insert(0, servicio.remitente)
+
+        self.entry_pass = ctk.CTkEntry(
+            self, width=390, show="•", placeholder_text="Contraseña de aplicación"
+        )
+        self.entry_pass.pack(padx=24, pady=6)
+        self.entry_pass.insert(0, servicio.password)
+
+        botones = ctk.CTkFrame(self, fg_color="transparent")
+        botones.pack(fill="x", padx=24, pady=(18, 0))
+        botones.grid_columnconfigure((0, 1), weight=1)
+
+        ctk.CTkButton(
+            botones,
+            text="Cancelar",
+            fg_color=COLOR_NEUTRO,
+            hover_color=COLOR_NEUTRO_HOVER,
+            text_color=COLOR_TEXTO,
+            command=self.destroy,
+        ).grid(row=0, column=0, padx=(0, 6), sticky="ew")
+        ctk.CTkButton(
+            botones,
+            text="Guardar",
+            fg_color=COLOR_PRIMARIO,
+            hover_color=COLOR_PRIMARIO_HOVER,
+            command=self._guardar,
+        ).grid(row=0, column=1, padx=(6, 0), sticky="ew")
+
+    def _guardar(self) -> None:
+        correo = self.entry_correo.get().strip()
+        clave = self.entry_pass.get().strip()
+        if not correo or not clave:
+            messagebox.showwarning(
+                "Datos incompletos", "Captura el correo y la contraseña.", parent=self
+            )
+            return
+        self.servicio.remitente = correo
+        self.servicio.password = clave
+        self.master.actualizar_estado_correo()
+        self.destroy()
+
+
+class VentanaProgresoEnvio(ctk.CTkToplevel):
+    """Muestra el avance del envío de constancias PDF, con bitácora y botón cancelar."""
+
+    def __init__(self, master, total: int, al_cancelar):
+        super().__init__(master, fg_color=COLOR_FONDO)
+        self.title("Envío de constancias PDF")
+        self.geometry("560x420")
+        self.transient(master)
+        self.protocol("WM_DELETE_WINDOW", lambda: None)
+        self.after(150, self.grab_set)
+
+        self.total = total
+        self.al_cancelar = al_cancelar
+
+        ctk.CTkLabel(
+            self,
+            text="Generando y enviando constancias PDF…",
+            font=ctk.CTkFont(size=18, weight="bold"),
+            text_color=COLOR_TEXTO,
+        ).pack(anchor="w", padx=22, pady=(18, 2))
+
+        self.lbl_avance = ctk.CTkLabel(
+            self, text=f"0 / {total}", text_color=COLOR_TEXTO_SUAVE
+        )
+        self.lbl_avance.pack(anchor="w", padx=22)
+
+        self.barra = ctk.CTkProgressBar(
+            self, progress_color=COLOR_PRIMARIO, fg_color=COLOR_BORDE, height=14
+        )
+        self.barra.set(0)
+        self.barra.pack(fill="x", padx=22, pady=10)
+
+        self.bitacora = ctk.CTkTextbox(
+            self,
+            fg_color=COLOR_PANEL,
+            text_color=COLOR_TEXTO,
+            border_width=1,
+            border_color=COLOR_BORDE,
+        )
+        self.bitacora.pack(fill="both", expand=True, padx=22, pady=(0, 10))
+        self.bitacora.configure(state="disabled")
+
+        self.btn = ctk.CTkButton(
+            self,
+            text="Cancelar envío",
+            fg_color=COLOR_AVISO,
+            hover_color=COLOR_AVISO_HOVER,
+            command=self._cancelar,
+        )
+        self.btn.pack(padx=22, pady=(0, 18), anchor="e")
+
+    def registrar(self, texto: str) -> None:
+        self.bitacora.configure(state="normal")
+        self.bitacora.insert("end", texto + "\n")
+        self.bitacora.see("end")
+        self.bitacora.configure(state="disabled")
+
+    def avanzar(self, hecho: int) -> None:
+        self.barra.set(hecho / self.total if self.total else 1)
+        self.lbl_avance.configure(text=f"{hecho} / {self.total}")
+
+    def _cancelar(self) -> None:
+        self.btn.configure(state="disabled", text="Cancelando…")
+        self.al_cancelar()
+
+    def terminar(self, titulo: str) -> None:
+        self.protocol("WM_DELETE_WINDOW", self.destroy)
+        self.registrar(f"\n{titulo}")
+        self.btn.configure(
+            text="Cerrar",
+            state="normal",
+            fg_color=COLOR_PRIMARIO,
+            hover_color=COLOR_PRIMARIO_HOVER,
+            command=self.destroy,
+        )
+
+
+# =============================================================================
+# 6. INTERFAZ PRINCIPAL
+# =============================================================================
+class AppConstanciasCTk(ctk.CTk):
+    """Ventana principal: tabla de registros, editor de celdas y acciones."""
+
+    def __init__(self):
+        super().__init__(fg_color=COLOR_FONDO)
+        self.title("Gestor de Constancias PDF y Envío")
+        self.geometry("1320x760")
+        self.minsize(1100, 640)
+
+        self.gestor = GestorExcelConstancias()
+        self.correo = ServicioCorreo(SMTP_SERVER, SMTP_PORT, EMAIL_REMITENTE, EMAIL_PASSWORD)
+
+        self.fila_seleccionada: int | None = None
+        self.entradas_edicion: dict[str, ctk.CTkEntry] = {}
+
+        self.cola_envio: queue.Queue = queue.Queue()
+        self.evento_cancelar = threading.Event()
+        self.ventana_progreso: VentanaProgresoEnvio | None = None
+        self.enviando = False
+
+        self.var_reenviar = tk.BooleanVar(value=False)
+
+        self._configurar_estilo_tabla()
+        self._construir_interfaz()
+        self._cargar_y_refrescar()
+        self.actualizar_estado_correo()
+
+    def _configurar_estilo_tabla(self) -> None:
+        estilo = ttk.Style(self)
+        estilo.theme_use("clam")
+        estilo.configure(
+            "Constancias.Treeview",
+            background=COLOR_PANEL,
+            fieldbackground=COLOR_PANEL,
+            foreground=COLOR_TEXTO,
+            rowheight=32,
+            borderwidth=0,
+            font=("Segoe UI", 10),
+        )
+        estilo.configure(
+            "Constancias.Treeview.Heading",
+            background=COLOR_ENCABEZADO,
+            foreground="#1E3A8A",
+            relief="flat",
+            font=("Segoe UI", 10, "bold"),
+            padding=(8, 8),
+        )
+        estilo.map(
+            "Constancias.Treeview",
+            background=[("selected", "#BFDBFE")],
+            foreground=[("selected", COLOR_TEXTO)],
+        )
+        estilo.map("Constancias.Treeview.Heading", background=[("active", "#BFDBFE")])
+
+    def _construir_interfaz(self) -> None:
+        self.grid_columnconfigure(0, weight=3)
+        self.grid_columnconfigure(1, weight=2)
+        self.grid_rowconfigure(1, weight=1)
+
+        self._construir_barra_superior()
+        self._construir_panel_tabla()
+        self._construir_panel_editor()
+        self._construir_barra_estado()
+
+    def _construir_barra_superior(self) -> None:
+        barra = ctk.CTkFrame(
+            self,
+            fg_color=COLOR_PANEL,
+            corner_radius=12,
+            border_width=1,
+            border_color=COLOR_BORDE,
+        )
+        barra.grid(row=0, column=0, columnspan=2, padx=16, pady=(16, 8), sticky="ew")
+        barra.grid_columnconfigure(2, weight=1)
+
+        ctk.CTkButton(
+            barra,
+            text="📂  Abrir .xlsx",
+            width=120,
+            fg_color=COLOR_PRIMARIO,
+            hover_color=COLOR_PRIMARIO_HOVER,
+            command=self._abrir_archivo,
+        ).grid(row=0, column=0, padx=(12, 6), pady=12)
+
+        self.entry_hoja = ctk.CTkEntry(
+            barra,
+            width=130,
+            placeholder_text="Hoja",
+            fg_color=COLOR_FONDO,
+            text_color=COLOR_TEXTO,
+            border_color=COLOR_BORDE,
+        )
+        self.entry_hoja.grid(row=0, column=1, padx=6, pady=12)
+        self.entry_hoja.bind("<Return>", lambda _e: self._cambiar_hoja())
+
+        self.lbl_archivo = ctk.CTkLabel(
+            barra, text="", anchor="w", text_color=COLOR_TEXTO_SUAVE
+        )
+        self.lbl_archivo.grid(row=0, column=2, padx=8, pady=12, sticky="ew")
+
+        self.entry_buscar = ctk.CTkEntry(
+            barra,
+            width=300,
+            placeholder_text="🔍  Buscar alumno, taller, estatus, folio…",
+            fg_color=COLOR_FONDO,
+            text_color=COLOR_TEXTO,
+            border_color=COLOR_BORDE,
+        )
+        self.entry_buscar.grid(row=0, column=3, padx=6, pady=12)
+        self.entry_buscar.bind("<KeyRelease>", lambda _e: self._refrescar_tabla())
+
+        ctk.CTkButton(
+            barra,
+            text="Limpiar",
+            width=80,
+            fg_color=COLOR_NEUTRO,
+            hover_color=COLOR_NEUTRO_HOVER,
+            text_color=COLOR_TEXTO,
+            command=self._limpiar_busqueda,
+        ).grid(row=0, column=4, padx=(0, 12), pady=12)
+
+    def _construir_panel_tabla(self) -> None:
+        panel = ctk.CTkFrame(
+            self,
+            fg_color=COLOR_PANEL,
+            corner_radius=12,
+            border_width=1,
+            border_color=COLOR_BORDE,
+        )
+        panel.grid(row=1, column=0, padx=(16, 8), pady=(4, 8), sticky="nsew")
+        panel.grid_columnconfigure(0, weight=1)
+        panel.grid_rowconfigure(1, weight=1)
+
+        encabezado = ctk.CTkFrame(panel, fg_color="transparent")
+        encabezado.grid(row=0, column=0, padx=14, pady=(12, 6), sticky="ew")
+        encabezado.grid_columnconfigure(0, weight=1)
+
+        self.lbl_contador = ctk.CTkLabel(
+            encabezado,
+            text="Registros: 0",
+            text_color=COLOR_TEXTO,
+            font=ctk.CTkFont(size=16, weight="bold"),
+        )
+        self.lbl_contador.grid(row=0, column=0, sticky="w")
+
+        ctk.CTkButton(
+            encabezado,
+            text="+ Nueva fila",
+            width=115,
+            fg_color=COLOR_PRIMARIO,
+            hover_color=COLOR_PRIMARIO_HOVER,
+            command=self._nueva_fila,
+        ).grid(row=0, column=1)
+
+        contenedor = tk.Frame(panel, bg=COLOR_PANEL)
+        contenedor.grid(row=1, column=0, padx=12, pady=(0, 6), sticky="nsew")
+        contenedor.grid_columnconfigure(0, weight=1)
+        contenedor.grid_rowconfigure(0, weight=1)
+
+        columnas = [c for c, _, _ in COLUMNAS_TABLA]
+        self.tabla = ttk.Treeview(
+            contenedor,
+            columns=columnas,
+            show="headings",
+            style="Constancias.Treeview",
+            selectmode="extended",
+        )
+        for clave, titulo, ancho in COLUMNAS_TABLA:
+            self.tabla.heading(clave, text=titulo)
+            self.tabla.column(clave, width=ancho, anchor="w")
+
+        scroll = ttk.Scrollbar(contenedor, orient="vertical", command=self.tabla.yview)
+        self.tabla.configure(yscrollcommand=scroll.set)
+        self.tabla.grid(row=0, column=0, sticky="nsew")
+        scroll.grid(row=0, column=1, sticky="ns")
+
+        self.tabla.tag_configure("enviado", background=FILA_ENVIADO)
+        self.tabla.tag_configure("error", background=FILA_ERROR)
+        self.tabla.tag_configure("no_acreditado", background=FILA_NO_ACREDITADO)
+        self.tabla.tag_configure("normal", background=FILA_NORMAL)
+        self.tabla.bind("<<TreeviewSelect>>", self._al_seleccionar)
+
+        leyenda = ctk.CTkLabel(
+            panel,
+            text="🟩 Enviado    🟥 Error    🟨 No acreditado    "
+            "·  Ctrl/Shift + clic para seleccionar varias filas",
+            text_color=COLOR_TEXTO_SUAVE,
+            font=ctk.CTkFont(size=12),
+        )
+        leyenda.grid(row=2, column=0, padx=14, pady=(0, 10), sticky="w")
+
+    def _construir_panel_editor(self) -> None:
+        panel = ctk.CTkFrame(
+            self,
+            fg_color=COLOR_PANEL,
+            corner_radius=12,
+            border_width=1,
+            border_color=COLOR_BORDE,
+        )
+        panel.grid(row=1, column=1, padx=(8, 16), pady=(4, 8), sticky="nsew")
+        panel.grid_columnconfigure(0, weight=1)
+        panel.grid_rowconfigure(1, weight=1)
+
+        self.lbl_editor = ctk.CTkLabel(
+            panel,
+            text="Editor de celdas",
+            text_color=COLOR_TEXTO,
+            font=ctk.CTkFont(size=16, weight="bold"),
+        )
+        self.lbl_editor.grid(row=0, column=0, padx=14, pady=(12, 6), sticky="w")
+
+        self.scroll_campos = ctk.CTkScrollableFrame(
+            panel, fg_color=COLOR_FONDO, corner_radius=8
+        )
+        self.scroll_campos.grid(row=1, column=0, padx=12, pady=6, sticky="nsew")
+        self.scroll_campos.grid_columnconfigure(1, weight=1)
+
+        rapidas = ctk.CTkFrame(panel, fg_color="transparent")
+        rapidas.grid(row=2, column=0, padx=12, pady=(6, 4), sticky="ew")
+        rapidas.grid_columnconfigure((0, 1), weight=1)
+
+        ctk.CTkButton(
+            rapidas,
+            text="✔  Marcar ACREDITADO",
+            fg_color=COLOR_EXITO,
+            hover_color=COLOR_EXITO_HOVER,
+            command=lambda: self._set_campo_rapido(COL_ESTATUS, "ACREDITADO"),
+        ).grid(row=0, column=0, padx=(0, 4), sticky="ew")
+
+        ctk.CTkButton(
+            rapidas,
+            text="✖  Marcar NO ACREDITADO",
+            fg_color=COLOR_AVISO,
+            hover_color=COLOR_AVISO_HOVER,
+            command=lambda: self._set_campo_rapido(COL_ESTATUS, "NO ACREDITADO"),
+        ).grid(row=0, column=1, padx=(4, 0), sticky="ew")
+
+        envio = ctk.CTkFrame(panel, fg_color=COLOR_FONDO, corner_radius=10)
+        envio.grid(row=3, column=0, padx=12, pady=(8, 4), sticky="ew")
+        envio.grid_columnconfigure((0, 1), weight=1)
+
+        ctk.CTkLabel(
+            envio,
+            text="Envío de correos con PDF",
+            text_color=COLOR_TEXTO,
+            font=ctk.CTkFont(size=14, weight="bold"),
+        ).grid(row=0, column=0, columnspan=2, padx=12, pady=(10, 2), sticky="w")
+
+        self.lbl_estado_correo = ctk.CTkLabel(
+            envio, text="", text_color=COLOR_TEXTO_SUAVE
+        )
+        self.lbl_estado_correo.grid(row=1, column=0, columnspan=2, padx=12, sticky="w")
+
+        self.btn_enviar_fila = ctk.CTkButton(
+            envio,
+            text="✉  Enviar fila",
+            fg_color=COLOR_ACENTO,
+            hover_color=COLOR_ACENTO_HOVER,
+            command=self._enviar_correo_seleccionado,
+        )
+        self.btn_enviar_fila.grid(row=2, column=0, padx=(12, 4), pady=8, sticky="ew")
+
+        self.btn_enviar_masivo = ctk.CTkButton(
+            envio,
+            text="🚀  Envío simultáneo",
+            fg_color=COLOR_PRIMARIO,
+            hover_color=COLOR_PRIMARIO_HOVER,
+            command=self._enviar_masivo,
+        )
+        self.btn_enviar_masivo.grid(row=2, column=1, padx=(4, 12), pady=8, sticky="ew")
+
+        ctk.CTkCheckBox(
+            envio,
+            text="Incluir ya enviados (reenvío)",
+            variable=self.var_reenviar,
+            text_color=COLOR_TEXTO,
+            fg_color=COLOR_PRIMARIO,
+            hover_color=COLOR_PRIMARIO_HOVER,
+        ).grid(row=3, column=0, padx=12, pady=(0, 6), sticky="w")
+
+        ctk.CTkButton(
+            envio,
+            text="⚙  Configurar correo",
+            height=26,
+            fg_color=COLOR_NEUTRO,
+            hover_color=COLOR_NEUTRO_HOVER,
+            text_color=COLOR_TEXTO,
+            command=self._abrir_config_correo,
+        ).grid(row=3, column=1, padx=(4, 12), pady=(0, 10), sticky="ew")
+
+        guardado = ctk.CTkFrame(panel, fg_color="transparent")
+        guardado.grid(row=4, column=0, padx=12, pady=(4, 14), sticky="ew")
+        guardado.grid_columnconfigure((0, 1), weight=1)
+
+        ctk.CTkButton(
+            guardado,
+            text="Aplicar a fila",
+            fg_color=COLOR_PRIMARIO,
+            hover_color=COLOR_PRIMARIO_HOVER,
+            command=self._aplicar_cambios_fila,
+        ).grid(row=0, column=0, padx=(0, 5), sticky="ew")
+
+        ctk.CTkButton(
+            guardado,
+            text="💾  Guardar en Excel",
+            fg_color=COLOR_EXITO,
+            hover_color=COLOR_EXITO_HOVER,
+            command=self._guardar_excel,
+        ).grid(row=0, column=1, padx=(5, 0), sticky="ew")
+
+    def _construir_barra_estado(self) -> None:
+        self.grid_rowconfigure(2, weight=0)
+        self.lbl_estado = ctk.CTkLabel(
+            self, text="Listo.", anchor="w", text_color=COLOR_TEXTO_SUAVE
+        )
+        self.lbl_estado.grid(row=2, column=0, columnspan=2, padx=20, pady=(0, 10), sticky="ew")
+
+    def _abrir_archivo(self) -> None:
+        ruta = filedialog.askopenfilename(
+            title="Seleccionar archivo Excel",
+            filetypes=[("Archivos Excel", "*.xlsx"), ("Todos los archivos", "*.*")],
+        )
+        if ruta:
+            self._cargar_y_refrescar(
+                nueva_ruta=ruta, nueva_hoja=self.entry_hoja.get().strip() or None
+            )
+
+    def _cambiar_hoja(self) -> None:
+        self._cargar_y_refrescar(nueva_hoja=self.entry_hoja.get().strip() or None)
+
+    def _cargar_y_refrescar(
+        self, nueva_ruta: str | None = None, nueva_hoja: str | None = None
+    ) -> None:
+        try:
+            self.gestor.cargar(nueva_ruta=nueva_ruta, nueva_hoja=nueva_hoja)
+            self.entry_hoja.delete(0, tk.END)
+            self.entry_hoja.insert(0, self.gestor.hoja or "")
+            self.lbl_archivo.configure(
+                text=f"{self.gestor.ruta_excel}  [{self.gestor.hoja}]"
+            )
+            self._construir_campos_edicion()
+            self.fila_seleccionada = 0 if len(self.gestor.df) > 0 else None
+            self._refrescar_tabla()
+            self._cargar_fila_en_editor()
+            self._set_estado(f"Archivo cargado: {len(self.gestor.df)} registros.")
+        except Exception as exc:
+            messagebox.showerror(
+                "Error al cargar", f"No se pudo abrir el archivo:\n{exc}"
+            )
+
+    def _limpiar_busqueda(self) -> None:
+        self.entry_buscar.delete(0, tk.END)
+        self._refrescar_tabla()
+
+    def _indices_visibles(self) -> list[int]:
+        df = self.gestor.df
+        termino = self.entry_buscar.get().strip().lower()
+        if not termino or df.empty:
+            return df.index.tolist()
+        mascara = df.apply(
+            lambda f: f.astype(str).str.lower().str.contains(termino, regex=False).any(),
+            axis=1,
+        )
+        return df[mascara].index.tolist()
+
+    @staticmethod
+    def _etiqueta_fila(fila: pd.Series) -> str:
+        envio = str(fila.get(COL_ENVIO, "")).strip().lower()
+        estatus = str(fila.get(COL_ESTATUS, "")).strip().upper()
+        if envio == ENVIO_ENVIADO.lower():
+            return "enviado"
+        if envio == ENVIO_ERROR.lower():
+            return "error"
+        if estatus and estatus != ESTATUS_ACREDITADO:
+            return "no_acreditado"
+        return "normal"
+
+    def _refrescar_tabla(self) -> None:
+        df = self.gestor.df
+        visibles = self._indices_visibles()
+
+        self.tabla.unbind("<<TreeviewSelect>>")
+        self.tabla.delete(*self.tabla.get_children())
+
+        for idx in visibles:
+            fila = df.loc[idx]
+            valores = []
+            for clave, _, _ in COLUMNAS_TABLA:
+                valor = str(fila.get(clave, "")).strip()
+                if clave == COL_ENVIO and not valor:
+                    valor = ENVIO_PENDIENTE
+                elif clave == COL_FOLIO and not valor:
+                    valor = "—"
+                valores.append(valor)
+            self.tabla.insert(
+                "", "end", iid=str(idx), values=valores, tags=(self._etiqueta_fila(fila),)
+            )
+
+        if (
+            self.fila_seleccionada is not None
+            and str(self.fila_seleccionada) in self.tabla.get_children()
+        ):
+            self.tabla.selection_set(str(self.fila_seleccionada))
+            self.tabla.see(str(self.fila_seleccionada))
+
+        self.tabla.bind("<<TreeviewSelect>>", self._al_seleccionar)
+        self.lbl_contador.configure(
+            text=f"Registros mostrados: {len(visibles)} / {len(df)}"
+        )
+
+    def _al_seleccionar(self, _evento=None) -> None:
+        seleccion = self.tabla.selection()
+        if len(seleccion) == 1:
+            self.fila_seleccionada = int(seleccion[0])
+            self._cargar_fila_en_editor()
+        elif len(seleccion) > 1:
+            self.lbl_editor.configure(text=f"{len(seleccion)} filas seleccionadas")
+
+    def _construir_campos_edicion(self) -> None:
+        for widget in self.scroll_campos.winfo_children():
+            widget.destroy()
+        self.entradas_edicion.clear()
+
+        for fila_ui, col in enumerate(self.gestor.df.columns):
+            ctk.CTkLabel(
+                self.scroll_campos,
+                text=col,
+                anchor="w",
+                width=165,
+                text_color=COLOR_TEXTO,
+            ).grid(row=fila_ui, column=0, padx=(4, 8), pady=5, sticky="w")
+
+            entry = ctk.CTkEntry(
+                self.scroll_campos,
+                fg_color=COLOR_PANEL,
+                text_color=COLOR_TEXTO,
+                border_color=COLOR_BORDE,
+            )
+            entry.grid(row=fila_ui, column=1, padx=(0, 4), pady=5, sticky="ew")
+            self.entradas_edicion[col] = entry
+
+    def _cargar_fila_en_editor(self) -> None:
+        if self.fila_seleccionada is None or self.fila_seleccionada >= len(self.gestor.df):
+            self.lbl_editor.configure(text="Editor de celdas (sin fila seleccionada)")
+            for entry in self.entradas_edicion.values():
+                entry.delete(0, tk.END)
+            return
+
+        fila = self.gestor.df.loc[self.fila_seleccionada]
+        alumno = fila.get(COL_NOMBRE, "")
+        self.lbl_editor.configure(
+            text=f"Editor — Fila {self.fila_seleccionada + 2}"
+            + (f" ({alumno})" if alumno else "")
+        )
+        for col, entry in self.entradas_edicion.items():
+            entry.delete(0, tk.END)
+            entry.insert(0, str(fila.get(col, "")))
+
+    def _set_campo_rapido(self, columna: str, valor: str) -> None:
+        if self.fila_seleccionada is None:
+            messagebox.showwarning("Sin selección", "Selecciona una fila primero.")
+            return
+        if columna in self.entradas_edicion:
+            self.entradas_edicion[columna].delete(0, tk.END)
+            self.entradas_edicion[columna].insert(0, valor)
+        self.gestor.df.at[self.fila_seleccionada, columna] = valor
+        self._refrescar_tabla()
+
+    def _aplicar_cambios_fila(self) -> None:
+        if self.fila_seleccionada is None:
+            messagebox.showwarning(
+                "Sin selección", "Selecciona o crea una fila primero."
+            )
+            return
+        for col, entry in self.entradas_edicion.items():
+            self.gestor.df.at[self.fila_seleccionada, col] = entry.get().strip()
+        self._cargar_fila_en_editor()
+        self._refrescar_tabla()
+        self._set_estado(
+            "Cambios aplicados en memoria. Pulsa 'Guardar en Excel' para escribirlos."
+        )
+
+    def _nueva_fila(self) -> None:
+        nueva = {col: "" for col in self.gestor.df.columns}
+        nueva[COL_ENVIO] = ENVIO_PENDIENTE
+        self.gestor.df = pd.concat(
+            [self.gestor.df, pd.DataFrame([nueva])], ignore_index=True
+        )
+        self.fila_seleccionada = len(self.gestor.df) - 1
+        self._refrescar_tabla()
+        self._cargar_fila_en_editor()
+
+    def _abrir_config_correo(self) -> None:
+        VentanaCredenciales(self, self.correo)
+
+    def actualizar_estado_correo(self) -> None:
+        if self.correo.configurado:
+            self.lbl_estado_correo.configure(
+                text=f"Remitente: {self.correo.remitente}",
+                text_color=COLOR_EXITO_HOVER,
+            )
+        else:
+            self.lbl_estado_correo.configure(
+                text="⚠ Remitente no configurado", text_color=COLOR_AVISO_HOVER
+            )
+
+    def _enviar_correo_seleccionado(self) -> None:
+        if self.fila_seleccionada is None:
+            messagebox.showwarning(
+                "Sin selección", "Selecciona una fila para enviar el correo."
+            )
+            return
+
+        fila = self.gestor.df.loc[self.fila_seleccionada]
+        ya_enviado = (
+            str(fila.get(COL_ENVIO, "")).strip().lower() == ENVIO_ENVIADO.lower()
+        )
+        permitir = False
+        if ya_enviado:
+            if not messagebox.askyesno(
+                "Ya enviado",
+                "Este registro ya figura como Enviado. ¿Deseas reenviarlo con su PDF?",
+            ):
+                return
+            permitir = True
+
+        motivo = ServicioCorreo.motivo_no_enviable(fila, permitir_reenvio=permitir)
+        if motivo:
+            messagebox.showwarning(
+                "No se puede enviar", f"{fila.get(COL_NOMBRE, '')}: {motivo}."
+            )
+            return
+
+        self._iniciar_envio([(self.fila_seleccionada, fila)])
+
+    def _enviar_masivo(self) -> None:
+        df = self.gestor.df
+        seleccion = [int(i) for i in self.tabla.selection()]
+        alcance = seleccion if len(seleccion) > 1 else self._indices_visibles()
+        descripcion = (
+            "las filas seleccionadas" if len(seleccion) > 1 else "los registros visibles"
+        )
+
+        reenviar = self.var_reenviar.get()
+        elegibles: list[tuple[int, pd.Series]] = []
+        omitidos = 0
+        for idx in alcance:
+            fila = df.loc[idx]
+            if ServicioCorreo.motivo_no_enviable(fila, permitir_reenvio=reenviar) is None:
+                elegibles.append((idx, fila))
+            else:
+                omitidos += 1
+
+        if not elegibles:
+            messagebox.showinfo(
+                "Nada que enviar",
+                "No hay registros elegibles (deben estar ACREDITADO, con correo válido "
+                "y pendientes de envío).",
+            )
+            return
+
+        confirmar = messagebox.askyesno(
+            "Confirmar envío simultáneo",
+            f"Se generará y enviará el PDF de {len(elegibles)} constancia(s) a {descripcion}.\n"
+            f"Se omitirán {omitidos} registro(s) no elegibles.\n\n¿Continuar?",
+        )
+        if confirmar:
+            self._iniciar_envio(elegibles)
+
+    def _iniciar_envio(self, registros: list[tuple[int, pd.Series]]) -> None:
+        if self.enviando:
+            return
+        if not self.correo.configurado:
+            messagebox.showwarning(
+                "Falta configurar el correo",
+                "Define el remitente y su contraseña de aplicación en 'Configurar correo'.",
+            )
+            self._abrir_config_correo()
+            return
+
+        self.enviando = True
+        self.evento_cancelar.clear()
+        self.cola_envio = queue.Queue()
+        self._bloquear_botones(True)
+
+        self.ventana_progreso = VentanaProgresoEnvio(
+            self, total=len(registros), al_cancelar=self.evento_cancelar.set
+        )
+        self._conteo_ok = 0
+        self._conteo_error = 0
+
+        hilo = threading.Thread(
+            target=self.correo.enviar_lote,
+            args=(registros, self.cola_envio, self.evento_cancelar),
+            daemon=True,
+        )
+        hilo.start()
+        self.after(100, self._procesar_cola_envio)
+
+    def _procesar_cola_envio(self) -> None:
+        terminado = False
+        try:
+            while True:
+                msg = self.cola_envio.get_nowait()
+                tipo = msg[0]
+
+                if tipo == "resultado":
+                    _, posicion, _total, idx, estado, detalle = msg
+                    self.gestor.df.at[idx, COL_ENVIO] = estado
+                    nombre = self.gestor.df.at[idx, COL_NOMBRE]
+                    if estado == ENVIO_ENVIADO:
+                        self._conteo_ok += 1
+                        self.ventana_progreso.registrar(f"✔ {nombre} ({detalle})")
+                    else:
+                        self._conteo_error += 1
+                        self.ventana_progreso.registrar(f"✖ {nombre} — {detalle}")
+                    self.ventana_progreso.avanzar(posicion)
+
+                elif tipo == "fin":
+                    self._finalizar_envio("Envío completado.")
+                    terminado = True
+                elif tipo == "cancelado":
+                    self._finalizar_envio("Envío cancelado por el usuario.")
+                    terminado = True
+                elif tipo == "fatal":
+                    self._finalizar_envio("El envío no pudo completarse.", fatal=msg[1])
+                    terminado = True
+        except queue.Empty:
+            pass
+
+        self._refrescar_tabla()
+        if not terminado:
+            self.after(150, self._procesar_cola_envio)
+
+    def _finalizar_envio(self, titulo: str, fatal: str | None = None) -> None:
+        resumen = (
+            f"{titulo}  Enviados: {self._conteo_ok}  |  Con error: {self._conteo_error}"
+        )
+        if fatal:
+            self.ventana_progreso.registrar(f"\n⚠ {fatal}")
+        self.ventana_progreso.terminar(resumen)
+
+        try:
+            if self._conteo_ok or self._conteo_error:
+                self.gestor.guardar()
+        except Exception as exc:
+            messagebox.showerror(
+                "Error al guardar",
+                f"Los correos se enviaron, pero no se pudo actualizar el Excel:\n{exc}",
+            )
+
+        self._set_estado(resumen)
+        self._bloquear_botones(False)
+        self.enviando = False
+
+    def _bloquear_botones(self, bloquear: bool) -> None:
+        estado = "disabled" if bloquear else "normal"
+        self.btn_enviar_fila.configure(state=estado)
+        self.btn_enviar_masivo.configure(state=estado)
+
+    def _guardar_excel(self) -> None:
+        try:
+            hoja = self.entry_hoja.get().strip()
+            if hoja:
+                self.gestor.hoja = hoja
+            self.gestor.guardar()
+            self.lbl_archivo.configure(
+                text=f"{self.gestor.ruta_excel}  [{self.gestor.hoja}]"
+            )
+            self._set_estado("Archivo guardado correctamente.")
+            messagebox.showinfo(
+                "Guardado",
+                f"Archivo actualizado correctamente:\n{self.gestor.ruta_excel}",
+            )
+        except Exception as exc:
+            messagebox.showerror(
+                "Error al guardar", f"No se pudo guardar el Excel:\n{exc}"
+            )
+
+    def _set_estado(self, texto: str) -> None:
+        self.lbl_estado.configure(text=texto)
+
+
+if __name__ == "__main__":
+    app = AppConstanciasCTk()
+    app.mainloop()
